@@ -1,9 +1,13 @@
-[README.md](https://github.com/user-attachments/files/36192247/README.md)
+[README.md](https://github.com/user-attachments/files/36192325/README.md)
 # Manipulador Robótico Autônomo – Pick and Place com Arduino
 
 Braço robótico em acrílico com **3 articulações + garra**, acionado por **4 servomotores SG90** e controlado por um **Arduino Uno**. Depois de iniciado, o braço pega um cubo no **ponto de coleta (X)**, leva até o **ponto de destino (Y)**, solta o cubo e recolhe o braço. O ciclo inteiro roda sem intervenção do operador.
 
 Projeto da **Atividade Integradora de Robótica**, Engenharia Mecânica, UNIUBE, 2026.
+
+## 🎥 Vídeo do projeto funcionando
+
+▶️ **[Assista no YouTube](https://youtube.com/shorts/WhpBP_3Lv2U)**
 
 ---
 
