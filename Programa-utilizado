@@ -1,0 +1,361 @@
+/*
+ * Controle de 4 servos SG90 via serial + sequencia da garra - Arduino Uno
+ *
+ * Comandos (maiusculas ou minusculas), terminados com Enter:
+ *   A90   move o servo A para 90 graus (0 a 180)
+ *   A+    attach do servo A
+ *   A-    detach do servo A
+ *   (o mesmo vale para B, C e D)
+ *   P     executa a sequencia (comeca com tudo recuado e garra fechada):
+ *         garra abre, B e C atuam, garra fecha, B e C recuam, A gira,
+ *         B e C atuam, garra abre, B e C recuam, garra fecha, fim
+ *
+ * Inicio automatico: ao ligar/resetar, faz uma contagem regressiva e roda a
+ * sequencia sozinho (AUTO_INICIO, REPETIR e tempos ajustaveis abaixo).
+ *
+ * Qualquer tecla (exceto Enter) enviada durante a contagem ou a sequencia
+ * CANCELA/ABORTA o movimento.
+ *
+ * Servos: A = base (gira)   B e C = braco (frente/tras/altura)
+ *         D = garra (abre/fecha)
+ *
+ * Todos os servos iniciam em detach.
+ * Serial: 115200 baud
+ */
+
+#include <Servo.h>
+#include <ctype.h>
+
+const uint8_t NUM_SERVOS = 4;
+const uint8_t PINOS[NUM_SERVOS] = {3, 5, 6, 9};   // A, B, C, D
+
+// Faixa de pulso em microssegundos. Ajuste se o seu SG90
+// nao alcancar o curso todo ou forcar nos extremos.
+const int PULSO_MIN = 500;
+const int PULSO_MAX = 2500;
+
+// ---------------- AJUSTES DA SEQUENCIA (calibre com a garra) ----------------
+const uint8_t SERVO_BASE  = 0;      // A
+const uint8_t SERVO_B     = 1;      // B (braco)
+const uint8_t SERVO_C     = 2;      // C (braco)
+const uint8_t SERVO_GARRA = 3;      // D
+
+// Poses do braco (B e C se movem juntos). Calibre com os comandos manuais:
+// b+ / b60 / c+ / c90 ... ate achar a altura certa.
+// No seu braco, angulo MAIOR em B abaixa o braco; MENOR levanta.
+const int B_RECUADO = 40;           // braco recolhido e alto (posicao de giro)
+const int B_FRENTE  = 120;          // braco estendido ate o cubo / ponto de soltar
+const int C_RECUADO = 0;            // ajuste conforme a funcao do C no braco
+const int C_FRENTE  = 50;
+
+const int GARRA_ABERTA  = 6;        // angulo da garra aberta
+const int GARRA_FECHADA = 23;       // angulo que segura o cubo (nao force!)
+
+const int BASE_INICIO = 45;         // angulo da base ao pegar o cubo
+const int GIRO        = 70;         // quanto a base gira
+const int DIRECAO     = 1;          // 1 = angulo aumenta, -1 = angulo diminui
+
+const bool VOLTAR_BASE = false;     // true = volta a base ao ponto inicial depois de tudo
+
+const int PASSO_MS    = 15;         // ms por grau (maior = movimento mais lento)
+const int ESPERA_MS   = 600;        // pausa entre as etapas
+
+// Inicio automatico
+const bool AUTO_INICIO    = true;   // roda a sequencia sozinho ao ligar/resetar
+const int  ATRASO_INICIO_S = 5;     // contagem regressiva antes de comecar (segundos)
+const bool REPETIR        = false;  // true = repete a sequencia em loop
+const int  PAUSA_CICLOS_MS = 3000;  // pausa entre repeticoes (se REPETIR = true)
+// ---------------------------------------------------------------------------
+
+const uint8_t TAM_BUFFER = 16;
+
+Servo servos[NUM_SERVOS];
+// Posicao usada no 1o attach: ja na pose inicial da sequencia, para o servo
+// nao dar um tranco ate 90 graus (e derrubar o braco) quando ligar.
+int angulos[NUM_SERVOS] = {BASE_INICIO, B_RECUADO, C_RECUADO, GARRA_ABERTA};
+
+char buffer[TAM_BUFFER];
+uint8_t tamanho = 0;
+bool estouro = false;
+bool abortado = false;
+bool autoAtivo = false;                           // repeticao automatica ligada
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println(F("Pronto. Comandos: A90, A+, A- (servos A-D), P = sequencia"));
+
+  if (AUTO_INICIO) {
+    Serial.println(F("Inicio automatico. Envie qualquer tecla para cancelar."));
+    abortado = false;
+    for (int s = ATRASO_INICIO_S; s > 0 && !abortado; s--) {
+      Serial.print(s);
+      Serial.print(F("... "));
+      espera(1000);
+    }
+    Serial.println();
+
+    if (abortado) {
+      Serial.println(F("Inicio automatico cancelado. Use P para rodar a sequencia."));
+    } else {
+      sequenciaGarra();
+      autoAtivo = REPETIR && !abortado;
+    }
+  }
+}
+
+void loop() {
+  if (autoAtivo) {
+    abortado = false;
+    espera(PAUSA_CICLOS_MS);
+    if (abortado) {
+      autoAtivo = false;
+      Serial.println(F("Repeticao cancelada."));
+    } else {
+      sequenciaGarra();
+      if (abortado) autoAtivo = false;
+    }
+  }
+
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+
+    if (c == '\r' || c == '\n') {
+      if (tamanho == 0 && !estouro) continue;     // ignora linha vazia / CR+LF
+      Serial.println();
+      if (estouro) {
+        Serial.println(F("ERRO: comando muito longo"));
+      } else {
+        buffer[tamanho] = '\0';
+        processaComando(buffer);
+      }
+      tamanho = 0;
+      estouro = false;
+    }
+    else if (c == '\b' || c == 127) {             // backspace
+      if (tamanho > 0) {
+        tamanho--;
+        Serial.print(F("\b \b"));
+      }
+    }
+    else {
+      Serial.write(c);                            // echo
+      if (c == ' ' || c == '\t') continue;        // ignora espacos
+      if (tamanho < TAM_BUFFER - 1) {
+        buffer[tamanho++] = toupper((unsigned char)c);
+      } else {
+        estouro = true;
+      }
+    }
+  }
+}
+
+void processaComando(const char *cmd) {
+  if (cmd[0] == 'P' && cmd[1] == '\0') {
+    sequenciaGarra();
+    return;
+  }
+
+  if (cmd[0] < 'A' || cmd[0] >= 'A' + NUM_SERVOS) {
+    Serial.println(F("ERRO: servo invalido (use A, B, C ou D, ou P)"));
+    return;
+  }
+
+  uint8_t i = cmd[0] - 'A';
+  const char *arg = cmd + 1;
+
+  if (strcmp(arg, "+") == 0) {
+    ligaServo(i);
+  }
+  else if (strcmp(arg, "-") == 0) {
+    desligaServo(i);
+  }
+  else {
+    moveServo(i, arg);
+  }
+}
+
+void ligaServo(uint8_t i) {
+  attachSemMensagem(i);
+  imprimeStatus(i, F("attach"));
+}
+
+void attachSemMensagem(uint8_t i) {
+  if (!servos[i].attached()) {
+    servos[i].write(angulos[i]);                  // define a posicao antes do attach
+    servos[i].attach(PINOS[i], PULSO_MIN, PULSO_MAX);
+    servos[i].write(angulos[i]);
+  }
+}
+
+void desligaServo(uint8_t i) {
+  if (servos[i].attached()) {
+    servos[i].detach();
+  }
+  imprimeStatus(i, F("detach"));
+}
+
+void moveServo(uint8_t i, const char *arg) {
+  uint8_t n = strlen(arg);
+  if (n < 1 || n > 3) {
+    Serial.println(F("ERRO: use +, - ou um angulo de 0 a 180"));
+    return;
+  }
+
+  for (uint8_t k = 0; k < n; k++) {
+    if (!isdigit((unsigned char)arg[k])) {
+      Serial.println(F("ERRO: use +, - ou um angulo de 0 a 180"));
+      return;
+    }
+  }
+
+  int angulo = atoi(arg);
+  if (angulo > 180) {
+    Serial.println(F("ERRO: angulo fora da faixa (0 a 180)"));
+    return;
+  }
+
+  angulos[i] = angulo;
+
+  if (servos[i].attached()) {
+    servos[i].write(angulo);
+    imprimeStatus(i, F("movendo"));
+  } else {
+    imprimeStatus(i, F("em detach, angulo salvo para o attach"));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sequencia da garra
+// ---------------------------------------------------------------------------
+
+// Qualquer tecla (menos Enter) recebida durante a sequencia aborta o movimento.
+// CR/LF sao ignorados, senao o "\n" que sobra apos o "\r" abortaria na hora.
+bool verificaAborto() {
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c != '\r' && c != '\n') abortado = true;
+  }
+  return abortado;
+}
+
+// Espera ms milissegundos, sem deixar de checar o aborto.
+void espera(int ms) {
+  while (ms > 0 && !verificaAborto()) {
+    int t = ms > 10 ? 10 : ms;
+    delay(t);
+    ms -= t;
+  }
+}
+
+// Move o servo i ate o destino, 1 grau por vez (evita picos de corrente).
+void moveSuave(uint8_t i, int destino) {
+  destino = constrain(destino, 0, 180);
+  attachSemMensagem(i);
+
+  while (angulos[i] != destino && !verificaAborto()) {
+    angulos[i] += (destino > angulos[i]) ? 1 : -1;
+    servos[i].write(angulos[i]);
+    delay(PASSO_MS);
+  }
+}
+
+// Move B e C ao mesmo tempo, 1 grau de cada por passo.
+void moveBraco(int destinoB, int destinoC) {
+  destinoB = constrain(destinoB, 0, 180);
+  destinoC = constrain(destinoC, 0, 180);
+  attachSemMensagem(SERVO_B);
+  attachSemMensagem(SERVO_C);
+
+  while ((angulos[SERVO_B] != destinoB || angulos[SERVO_C] != destinoC)
+         && !verificaAborto()) {
+    if (angulos[SERVO_B] != destinoB) {
+      angulos[SERVO_B] += (destinoB > angulos[SERVO_B]) ? 1 : -1;
+      servos[SERVO_B].write(angulos[SERVO_B]);
+    }
+    if (angulos[SERVO_C] != destinoC) {
+      angulos[SERVO_C] += (destinoC > angulos[SERVO_C]) ? 1 : -1;
+      servos[SERVO_C].write(angulos[SERVO_C]);
+    }
+    delay(PASSO_MS);
+  }
+}
+
+void etapa(const __FlashStringHelper *txt) {
+  Serial.println(txt);
+}
+
+void sequenciaGarra() {
+  int baseDestino = constrain(BASE_INICIO + DIRECAO * GIRO, 0, 180);
+
+  Serial.print(F("SEQUENCIA: base "));
+  Serial.print(BASE_INICIO);
+  Serial.print(F(" -> "));
+  Serial.print(baseDestino);
+  Serial.println(F(" graus. Envie qualquer tecla para abortar."));
+
+  abortado = false;
+
+  etapa(F("0/9 posicao inicial: braco recuado"));
+  moveBraco(B_RECUADO, C_RECUADO);
+  moveSuave(SERVO_BASE, BASE_INICIO);
+  espera(ESPERA_MS);
+
+  // A garra ainda esta em detach (fechada). O attach ja e feito na posicao
+  // ABERTA, entao ela abre direto, sem fechar antes.
+  etapa(F("1/9 garra abre"));
+  moveSuave(SERVO_GARRA, GARRA_ABERTA);
+  espera(ESPERA_MS);
+
+  etapa(F("2/9 B e C atuam (ate o cubo)"));
+  moveBraco(B_FRENTE, C_FRENTE);
+  espera(ESPERA_MS);
+
+  etapa(F("3/9 garra fecha (pega o cubo)"));
+  moveSuave(SERVO_GARRA, GARRA_FECHADA);
+  espera(ESPERA_MS);
+
+  etapa(F("4/9 B e C recuam (garra segue fechada)"));
+  moveBraco(B_RECUADO, C_RECUADO);
+  espera(ESPERA_MS);
+
+  etapa(F("5/9 A gira"));
+  moveSuave(SERVO_BASE, baseDestino);
+  espera(ESPERA_MS);
+
+  etapa(F("6/9 B e C atuam (ponto de soltar)"));
+  moveBraco(B_FRENTE, C_FRENTE);
+  espera(ESPERA_MS);
+
+  etapa(F("7/9 garra abre (solta o cubo)"));
+  moveSuave(SERVO_GARRA, GARRA_ABERTA);
+  espera(ESPERA_MS);
+
+  etapa(F("8/9 B e C recuam"));
+  moveBraco(B_RECUADO, C_RECUADO);
+  espera(ESPERA_MS);
+
+  etapa(F("9/9 garra fecha"));
+  moveSuave(SERVO_GARRA, GARRA_FECHADA);
+  espera(ESPERA_MS);
+
+  if (VOLTAR_BASE) {
+    etapa(F("base volta ao ponto inicial"));
+    moveSuave(SERVO_BASE, BASE_INICIO);
+  }
+
+  if (abortado) {
+    Serial.println(F("ABORTADO. Servos continuam em attach."));
+  } else {
+    Serial.println(F("OK: sequencia concluida"));
+  }
+}
+
+void imprimeStatus(uint8_t i, const __FlashStringHelper *msg) {
+  Serial.print(F("OK: servo "));
+  Serial.print((char)('A' + i));
+  Serial.print(F(" "));
+  Serial.print(msg);
+  Serial.print(F(" ("));
+  Serial.print(angulos[i]);
+  Serial.println(F(" graus)"));
+}
